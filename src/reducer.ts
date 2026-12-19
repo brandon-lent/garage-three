@@ -2,6 +2,7 @@ import {
   advanceDraftTimers,
   adjustRest,
   beginCarry,
+  carryIsLive,
   createDraft,
   draftToSession,
   pauseRest,
@@ -43,6 +44,7 @@ export type Action =
   | { type: "set-carry-weight"; weight: string }
   | { type: "start-carry"; now: number }
   | { type: "stop-carry"; now: number }
+  | { type: "pause-carry" }
   | { type: "reset-carry" }
   | { type: "tick"; now: number }
   | { type: "add-cardio"; entry: CardioEntry }
@@ -63,7 +65,8 @@ export function reducer(state: Persisted, action: Action): Persisted {
     case "discard":
       return state.draft ? { ...state, draft: null } : state;
     case "toggle-set": {
-      if (!state.draft?.exercises[action.exerciseId]) return state;
+      const target = state.draft?.exercises[action.exerciseId]?.sets[action.setIndex];
+      if (!state.draft || !target) return state;
       const toggled = mapExercise(state.draft, action.exerciseId, (log) => ({
         ...log,
         sets: log.sets.map((set, index) => (index === action.setIndex ? { ...set, done: !set.done } : set)),
@@ -71,11 +74,12 @@ export function reducer(state: Persisted, action: Action): Persisted {
       if (!toggled) return state;
       const before = state.draft.exercises[action.exerciseId]?.sets[action.setIndex]?.done;
       const after = toggled.exercises[action.exerciseId]?.sets[action.setIndex]?.done;
+      const touched = { ...toggled, lastActivityAt: Math.max(toggled.lastActivityAt ?? 0, action.now) };
       if (before === false && after === true && state.prefs.autoRest) {
-        const seconds = restSecondsAfterCheck(toggled, action.exerciseId);
-        if (seconds) return { ...state, draft: { ...toggled, rest: startRestState(seconds, action.now) } };
+        const seconds = restSecondsAfterCheck(touched, action.exerciseId);
+        if (seconds) return { ...state, draft: { ...touched, rest: startRestState(seconds, action.now) } };
       }
-      return { ...state, draft: toggled };
+      return { ...state, draft: touched };
     }
     case "edit-set": {
       if (!state.draft) return state;
@@ -145,15 +149,35 @@ export function reducer(state: Persisted, action: Action): Persisted {
       return { ...state, draft: { ...state.draft, carry: { ...state.draft.carry, implementWeight: action.weight } } };
     }
     case "start-carry": {
-      if (!state.draft?.carry) return state;
-      return { ...state, draft: { ...state.draft, carry: beginCarry(state.draft.carry, action.now) } };
+      if (!state.draft?.carry || carryIsLive(state.draft.carry)) return state;
+      // The carry timer runs its own get-ready and rest phases, so a leftover lift rest would just compete with it.
+      return {
+        ...state,
+        draft: {
+          ...state.draft,
+          carry: beginCarry(state.draft.carry, action.now),
+          rest: skipRest(state.draft.rest),
+          lastActivityAt: action.now,
+        },
+      };
     }
     case "stop-carry": {
       if (!state.draft?.carry) return state;
-      return { ...state, draft: { ...state.draft, carry: stopCarryEarly(state.draft.carry, action.now) } };
+      const carry = stopCarryEarly(state.draft.carry, action.now);
+      if (carry === state.draft.carry) return state;
+      return { ...state, draft: { ...state.draft, carry, lastActivityAt: action.now } };
+    }
+    case "pause-carry": {
+      // Between rounds (get ready / rest) you can step away; held rounds stay, "Resume carries" picks up the next one.
+      const carry = state.draft?.carry;
+      if (!state.draft || !carry || (carry.timer.phase !== "ready" && carry.timer.phase !== "rest")) return state;
+      return {
+        ...state,
+        draft: { ...state.draft, carry: { ...carry, timer: { phase: "idle", roundIndex: carry.timer.roundIndex, phaseEndsAt: null } } },
+      };
     }
     case "reset-carry": {
-      if (!state.draft?.carry) return state;
+      if (!state.draft?.carry || carryIsLive(state.draft.carry)) return state;
       const carry = state.draft.carry;
       return {
         ...state,

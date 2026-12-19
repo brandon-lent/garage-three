@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { localDateKey, parseNum, sanitizeDecimal, sanitizeInt, uid } from "../format";
 import { useStore } from "../store";
-import type { CardioKind } from "../types";
+import type { CardioEntry, CardioKind } from "../types";
 
 const KINDS: { id: CardioKind; label: string }[] = [
   { id: "fightcamp", label: "FightCamp" },
@@ -25,7 +25,7 @@ export function CardioForm() {
     const mins = parseNum(minutes);
     const miles = parseNum(distance);
     const stepCount = parseNum(steps);
-    if (!date) {
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
       setError("Add a date.");
       setSaved("");
       return;
@@ -45,9 +45,7 @@ export function CardioForm() {
       setSaved("");
       return;
     }
-    dispatch({
-      type: "add-cardio",
-      entry: {
+    const entry: CardioEntry = {
         id: uid(),
         kind,
         date,
@@ -57,8 +55,8 @@ export function CardioForm() {
         note: kind === "fightcamp" ? note.trim() : "",
         feel: kind === "run" ? feel.trim() : "",
         createdAt: Date.now(),
-      },
-    });
+    };
+    dispatch({ type: "add-cardio", entry });
     setMinutes("");
     setDistance("");
     setSteps("");
@@ -97,7 +95,7 @@ export function CardioForm() {
       </div>
       <label className="field">
         Date
-        <input data-testid="cardio-date" type="date" value={date} onChange={(event) => setDate(event.target.value)} />
+        <input data-testid="cardio-date" type="date" value={date} max={localDateKey(new Date())} onChange={(event) => setDate(event.target.value)} />
       </label>
       {kind === "run" && (
         <label className="field">
@@ -105,6 +103,8 @@ export function CardioForm() {
           <input
             data-testid="cardio-distance"
             inputMode="decimal"
+            enterKeyHint="done"
+            autoComplete="off"
             value={distance}
             placeholder="2.5"
             onChange={(event) => setDistance(sanitizeDecimal(event.target.value))}
@@ -117,6 +117,8 @@ export function CardioForm() {
           <input
             data-testid="cardio-minutes"
             inputMode="decimal"
+            enterKeyHint="done"
+            autoComplete="off"
             value={minutes}
             placeholder={kind === "fightcamp" ? "20" : "30"}
             onChange={(event) => setMinutes(sanitizeDecimal(event.target.value))}
@@ -130,6 +132,8 @@ export function CardioForm() {
             <input
               data-testid="cardio-minutes"
               inputMode="decimal"
+            enterKeyHint="done"
+            autoComplete="off"
               value={minutes}
               placeholder="25"
               onChange={(event) => setMinutes(sanitizeDecimal(event.target.value))}
@@ -140,6 +144,9 @@ export function CardioForm() {
             <input
               data-testid="cardio-steps"
               inputMode="numeric"
+              pattern="[0-9]*"
+              enterKeyHint="done"
+              autoComplete="off"
               value={steps}
               placeholder="4000"
               onChange={(event) => setSteps(sanitizeInt(event.target.value))}
@@ -177,7 +184,7 @@ export function CardioForm() {
         </p>
       )}
       {saved && (
-        <p className="saved" data-testid="cardio-saved">
+        <p className="saved" role="status" data-testid="cardio-saved">
           {saved}
         </p>
       )}

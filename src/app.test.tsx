@@ -4,7 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { onCue, resetCueDedupe } from "./audio";
 import { localDateKey } from "./format";
-import { createDraft } from "./logic";
+import { createDraft, draftToSession } from "./logic";
+import cssSource from "./index.css?raw";
 import { STORAGE_KEY, serializeState } from "./storage";
 import type { CueKind, Persisted } from "./types";
 
@@ -172,5 +173,106 @@ describe("Garage Three app", () => {
     await user.upload(screen.getByTestId("import-file"), file);
     expect(await screen.findByTestId("import-error")).toHaveTextContent(/isn't valid JSON|isn't a Garage Three backup|couldn't be read/);
     expect(serializeState({ version: 1, sessions: [], cardio: [], draft: null, prefs: { autoRest: true } })).toContain("exportedAt");
+  });
+
+  it("logs the next set from the thumb-zone dock and follows the superset order", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByTestId("start-monday"));
+    const dock = screen.getByTestId("next-dock");
+    expect(dock).toHaveTextContent(/A1 · set 1\/4/);
+    expect(dock).toHaveTextContent("Reverse lunges");
+    expect(screen.getByTestId("exercise-reverse-lunge")).toHaveClass("current");
+    await user.click(screen.getByTestId("dock-done"));
+    expect(screen.getByTestId("set-done-reverse-lunge-0")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("rest-remaining").textContent).toMatch(/^1:1[45]$/);
+    expect(screen.getByTestId("next-dock")).toHaveTextContent(/A2 · set 1\/4/);
+    expect(screen.getByTestId("next-dock")).toHaveTextContent("Pull-ups");
+    expect(screen.getByTestId("exercise-pullup")).toHaveClass("current");
+  });
+
+  it("won't save an empty workout and offers discard instead", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByTestId("start-wednesday"));
+    await user.click(screen.getByTestId("finish-workout"));
+    expect(screen.getByTestId("finish-empty")).toBeInTheDocument();
+    expect(screen.getByTestId("save-workout")).toBeDisabled();
+    await user.click(screen.getByTestId("cancel-finish"));
+    await user.click(screen.getByTestId("set-done-deadlift-0"));
+    await user.click(screen.getByTestId("finish-workout"));
+    expect(screen.getByTestId("save-workout")).toBeEnabled();
+    await user.click(screen.getByTestId("save-workout"));
+    expect(screen.getByTestId("start-workout")).toBeInTheDocument();
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as Persisted;
+    expect(stored.sessions).toHaveLength(1);
+    expect(stored.draft).toBeNull();
+  });
+
+  it("needs two taps to delete a saved workout", async () => {
+    const draft = createDraft("monday", Date.now() - 60_000, []);
+    draft.exercises.bench!.sets[0] = { weight: "135", reps: "6", done: true };
+    seed({ version: 1, sessions: [draftToSession(draft, Date.now())], cardio: [], draft: null, prefs: { autoRest: true } });
+    window.location.hash = "#/history";
+    const user = userEvent.setup();
+    render(<App />);
+    const id = draft.id;
+    await user.click(screen.getByTestId(`delete-session-${id}`));
+    expect(screen.getByTestId(`session-${id}`)).toBeInTheDocument();
+    await user.click(screen.getByTestId(`delete-session-${id}-cancel`));
+    expect(screen.getByTestId(`session-${id}`)).toBeInTheDocument();
+    await user.click(screen.getByTestId(`delete-session-${id}`));
+    await user.click(screen.getByTestId(`delete-session-${id}-confirm`));
+    expect(screen.queryByTestId(`session-${id}`)).not.toBeInTheDocument();
+  });
+
+  it("hands the bottom bar to the carry timer while carries run", async () => {
+    const now = Date.now();
+    const draft = createDraft("friday", now - 20 * 60_000, []);
+    for (const log of Object.values(draft.exercises)) log?.sets.forEach((set) => (set.done = true));
+    seed({ version: 1, sessions: [], cardio: [], draft, prefs: { autoRest: true } });
+    window.location.hash = "#/workout";
+    const user = userEvent.setup();
+    render(<App />);
+    expect(screen.getByTestId("next-dock")).toHaveTextContent("Farmer carries");
+    expect(screen.getByTestId("rest-timer")).toBeInTheDocument();
+    await user.click(screen.getByTestId("dock-carry-start"));
+    expect(screen.getByTestId("carry-phase")).toHaveTextContent(/Get ready · round 1 of 3/);
+    expect(screen.queryByTestId("rest-timer")).not.toBeInTheDocument();
+    expect(screen.getByTestId("next-dock")).toHaveTextContent(/Get ready/);
+  });
+
+  it("shows what you lifted last time on the same day", async () => {
+    const old = createDraft("monday", Date.now() - 7 * 86_400_000, []);
+    old.exercises.bench!.sets = old.exercises.bench!.sets.map(() => ({ weight: "135", reps: "6", done: true }));
+    seed({ version: 1, sessions: [draftToSession(old, Date.now() - 7 * 86_400_000 + 1_800_000)], cardio: [], draft: null, prefs: { autoRest: true } });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByTestId("start-monday"));
+    expect(screen.getByTestId("last-bench")).toHaveTextContent("Last: 135 lb × 6, 6, 6, 6 · go heavier today");
+    expect(screen.getByTestId("weight-bench-0")).toHaveValue("135");
+  });
+
+  it("warns loudly when the phone refuses to save", async () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    render(<App />);
+    expect(await screen.findByTestId("save-warning")).toHaveTextContent(/Export a backup/);
+    setItem.mockRestore();
+  });
+
+  it("uses numeric keypads and no-zoom inputs for every number field", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByTestId("start-friday"));
+    const numberFields = screen.getAllByRole("textbox").filter((input) => /^(weight|reps|carry-weight)/.test(input.getAttribute("data-testid") ?? ""));
+    expect(numberFields.length).toBeGreaterThan(10);
+    for (const input of numberFields) {
+      expect(["decimal", "numeric"]).toContain(input.getAttribute("inputmode"));
+    }
+    expect(cssSource).toMatch(/input:not\(\[type="file"\]\) \{[^}]*font-size: 16px/);
+    expect(cssSource).toContain("env(safe-area-inset-bottom");
+    expect(cssSource).toContain("env(safe-area-inset-top)");
   });
 });

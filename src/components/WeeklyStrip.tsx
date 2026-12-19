@@ -1,6 +1,17 @@
 import { formatWeekTitle } from "../format";
-import { weekStrip } from "../logic";
+import { weekStrip, type DayMark } from "../logic";
+import { getWorkout } from "../program";
 import { useStore } from "../store";
+
+function dayLabel(day: DayMark): string {
+  const done = [
+    ...day.lifts.map((id) => `${getWorkout(id).day} lift`),
+    day.fightcamp ? "FightCamp" : "",
+    day.run ? "run" : "",
+    day.walk ? "walk" : "",
+  ].filter(Boolean);
+  return `${day.label} ${day.dayNum}${day.isToday ? ", today" : ""}: ${done.length ? done.join(", ") : "nothing logged"}`;
+}
 
 export function WeeklyStrip({ now = new Date() }: { now?: Date }) {
   const { state } = useStore();
@@ -11,29 +22,36 @@ export function WeeklyStrip({ now = new Date() }: { now?: Date }) {
         <h2>This week</h2>
         <p className="quiet">{formatWeekTitle(now)}</p>
       </div>
-      <div className="week">
+      <div className="week" role="list">
         {days.map((day) => (
-          <div key={day.date} className={day.isToday ? "day today" : "day"} data-testid={`day-${day.date}`} data-today={day.isToday ? "true" : "false"}>
-            <span className="dow">{day.label}</span>
-            <span className="num">{day.dayNum}</span>
-            <span className="marks">
+          <div
+            key={day.date}
+            role="listitem"
+            className={day.isToday ? "day today" : "day"}
+            data-testid={`day-${day.date}`}
+            data-today={day.isToday ? "true" : "false"}
+            aria-label={dayLabel(day)}
+          >
+            <span className="dow" aria-hidden="true">{day.label}</span>
+            <span className="num" aria-hidden="true">{day.dayNum}</span>
+            <span className="marks" aria-hidden="true">
               {day.lifts.length > 0 && (
-                <span className="mark-pip lift" data-testid={`mark-${day.date}-lift`} aria-label="Lift completed">
+                <span className="mark-pip lift" data-testid={`mark-${day.date}-lift`} >
                   L
                 </span>
               )}
               {day.fightcamp && (
-                <span className="mark-pip fight" data-testid={`mark-${day.date}-fightcamp`} aria-label="FightCamp">
+                <span className="mark-pip fight" data-testid={`mark-${day.date}-fightcamp`} >
                   F
                 </span>
               )}
               {day.run && (
-                <span className="mark-pip run" data-testid={`mark-${day.date}-run`} aria-label="Easy run">
+                <span className="mark-pip run" data-testid={`mark-${day.date}-run`} >
                   R
                 </span>
               )}
               {day.walk && (
-                <span className="mark-pip walk" data-testid={`mark-${day.date}-walk`} aria-label="Walk">
+                <span className="mark-pip walk" data-testid={`mark-${day.date}-walk`} >
                   W
                 </span>
               )}
@@ -41,7 +59,7 @@ export function WeeklyStrip({ now = new Date() }: { now?: Date }) {
           </div>
         ))}
       </div>
-      <p className="legend">
+      <p className="legend" aria-hidden="true">
         <span><i className="mark-pip lift">L</i>Lift</span>
         <span><i className="mark-pip fight">F</i>FightCamp</span>
         <span><i className="mark-pip run">R</i>Run</span>

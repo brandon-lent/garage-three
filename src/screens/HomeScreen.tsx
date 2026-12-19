@@ -1,8 +1,16 @@
 import { useState } from "react";
 import { CardioForm } from "../components/CardioForm";
 import { WeeklyStrip } from "../components/WeeklyStrip";
-import { formatClock } from "../format";
-import { countDoneSets, elapsedSeconds, missedThisWeek, movementLine, suggestedWorkoutId } from "../logic";
+import { formatClock, formatShort } from "../format";
+import {
+  countDoneSets,
+  elapsedSeconds,
+  hasLoggedWork,
+  isStaleDraft,
+  missedThisWeek,
+  movementLine,
+  suggestedWorkoutId,
+} from "../logic";
 import { getWorkout, WORKOUT_ORDER } from "../program";
 import { useStore } from "../store";
 import { useNow } from "../useNow";
@@ -37,7 +45,8 @@ export function HomeScreen({ onOpenWorkout }: { onOpenWorkout: () => void }) {
       onOpenWorkout();
       return;
     }
-    if (state.draft) {
+    // An untouched draft (opened by mistake) is replaced without nagging.
+    if (state.draft && hasLoggedWork(state.draft)) {
       setReplaceId(id);
       return;
     }
@@ -57,9 +66,14 @@ export function HomeScreen({ onOpenWorkout }: { onOpenWorkout: () => void }) {
           {workout.day} · about {workout.minutes} min
           {state.draft ? ` · ${countDoneSets(state.draft)} sets logged · ${formatClock(elapsed)}` : ""}
         </p>
-        <p className="lede" style={{ marginTop: 6 }}>
+        <p className="lede movements">
           {movementLine(activeId, state.draft?.fridayPress ?? "bench")}
         </p>
+        {state.draft && isStaleDraft(state.draft, Date.now()) && (
+          <p className="missed" data-testid="stale-home">
+            This workout was started {formatShort(new Date(state.draft.startedAt))}. Open it to save or discard it.
+          </p>
+        )}
         {missed.length > 0 && (
           <p className="missed" data-testid="missed-note">
             {missed.map((id) => getWorkout(id).day).join(" and ")} {missed.length === 1 ? "is" : "are"} still open this week.
@@ -73,15 +87,16 @@ export function HomeScreen({ onOpenWorkout }: { onOpenWorkout: () => void }) {
         <button type="button" className="go" data-testid="start-workout" onClick={() => open(activeId)}>
           {state.draft ? `Resume ${workout.day}` : `Start ${workout.day}`}
         </button>
-        <div className="day-starts">
+        <p className="quiet day-starts-label">Or pick a day</p>
+        <div className="day-starts" role="group" aria-label="Start a specific day">
           {WORKOUT_ORDER.map((id) => (
-            <button key={id} type="button" className="day-start" data-testid={`start-${id}`} aria-pressed={activeId === id} onClick={() => open(id)}>
+            <button key={id} type="button" className="day-start" data-testid={`start-${id}`} aria-current={activeId === id ? "true" : undefined} onClick={() => open(id)}>
               {getWorkout(id).day}
             </button>
           ))}
         </div>
         {replaceId && (
-          <div className="confirm">
+          <div className="confirm" role="alertdialog" aria-label="Replace workout">
             <p>
               Discard the in-progress {getWorkout(state.draft?.workoutId ?? "monday").day} workout and start {getWorkout(replaceId).day}?
             </p>
@@ -98,7 +113,7 @@ export function HomeScreen({ onOpenWorkout }: { onOpenWorkout: () => void }) {
               >
                 Start {getWorkout(replaceId).day}
               </button>
-              <button type="button" className="ghost" onClick={() => setReplaceId(null)}>
+              <button type="button" className="ghost" data-testid="cancel-replace" onClick={() => setReplaceId(null)}>
                 Keep going
               </button>
             </div>

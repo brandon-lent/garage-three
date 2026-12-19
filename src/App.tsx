@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import "./index.css";
 import { RestTimerBar } from "./components/RestTimerBar";
 import { formatPretty } from "./format";
+import { carryIsLive } from "./logic";
 import { CardioScreen } from "./screens/CardioScreen";
 import { HistoryScreen } from "./screens/HistoryScreen";
 import { HomeScreen } from "./screens/HomeScreen";
@@ -49,7 +50,7 @@ function IconHistory() {
 }
 
 export function Shell() {
-  const { state } = useStore();
+  const { state, saveFailed } = useStore();
   const [tab, setTab] = useState<Tab>(() => readTab());
 
   useEffect(() => {
@@ -72,11 +73,23 @@ export function Shell() {
     const hash = next === "home" ? "#/" : `#/${next}`;
     if (window.location.hash !== hash) window.location.hash = hash;
     setTab(next);
+    window.scrollTo(0, 0);
   };
 
+  // The carry timer has its own get-ready/rest phases, so the lift rest bar steps aside while it runs.
+  const showRest = !!state.draft && !carryIsLive(state.draft.carry);
+  const showDock = !!state.draft && tab === "workout";
+  const appClass = ["app", showRest ? "has-rest" : "", showDock ? "has-dock" : ""].filter(Boolean).join(" ");
+
   return (
-    <div className={state.draft ? "app has-rest" : "app"}>
+    <div className={appClass}>
       <main className="screen">
+        {saveFailed && (
+          <p className="save-warning" role="alert" data-testid="save-warning">
+            This phone isn't letting Garage Three save (private browsing or storage full). Export a backup from History before
+            closing the app.
+          </p>
+        )}
         <header className="top">
           <button type="button" className="wordmark" onClick={() => go("home")}>
             Garage Three
@@ -88,8 +101,8 @@ export function Shell() {
         {tab === "cardio" && <CardioScreen />}
         {tab === "history" && <HistoryScreen />}
       </main>
-      {state.draft && <RestTimerBar />}
-      <nav className="tab-bar" aria-label="Primary">
+      {showRest && <RestTimerBar />}
+      <nav className="tab-bar" aria-label="Sections">
         <button type="button" data-testid="nav-home" aria-current={tab === "home" ? "page" : undefined} onClick={() => go("home")}>
           <IconHome />
           Home
@@ -98,6 +111,7 @@ export function Shell() {
           <IconLift />
           Workout
           {state.draft && <span className="dot" aria-hidden="true" />}
+          {state.draft && <span className="sr-only">(in progress)</span>}
         </button>
         <button type="button" data-testid="nav-cardio" aria-current={tab === "cardio" ? "page" : undefined} onClick={() => go("cardio")}>
           <IconCardio />

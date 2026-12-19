@@ -28,10 +28,25 @@ function getCtx(): AudioContext | null {
  * and resumed inside a user gesture. Call this from pointerdown / the tap
  * that starts a timer.
  */
+function wake(context: AudioContext): void {
+  // iOS reports "interrupted" (not just "suspended") after a call, Siri, or backgrounding.
+  if (context.state !== "running") void context.resume().catch(() => {});
+}
+
+/** Resume an already-created context (e.g. when the app comes back to the foreground). */
+export function resumeAudio(): void {
+  if (ctx) wake(ctx);
+}
+
 export function unlockAudio(): void {
-  const context = getCtx();
+  let context: AudioContext | null = null;
+  try {
+    context = getCtx();
+  } catch {
+    return;
+  }
   if (!context) return;
-  if (context.state === "suspended") void context.resume();
+  wake(context);
   if (unlocked) return;
   const buffer = context.createBuffer(1, 1, 22050);
   const source = context.createBufferSource();
@@ -62,7 +77,7 @@ function tone(context: AudioContext, when: number, freq: number, duration: numbe
 function sound(kind: CueKind): void {
   const context = getCtx();
   if (!context) return;
-  if (context.state === "suspended") void context.resume();
+  wake(context);
   const now = context.currentTime + 0.01;
   if (kind === "rest-done") {
     tone(context, now, 880, 0.12, 0.2);

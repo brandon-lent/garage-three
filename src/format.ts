@@ -70,7 +70,8 @@ export function formatWeight(n: number): string {
 }
 
 export function sanitizeDecimal(value: string): string {
-  const clean = value.replace(/[^\d.]/g, "");
+  // Some iOS keyboards/locales type "," as the decimal separator.
+  const clean = value.replace(/,/g, ".").replace(/[^\d.]/g, "");
   const [head, ...rest] = clean.split(".");
   if (!rest.length) return head.slice(0, 6);
   return `${head.slice(0, 4)}.${rest.join("").slice(0, 2)}`;

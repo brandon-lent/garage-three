@@ -3,7 +3,7 @@ import viteSource from "../vite.config.ts?raw";
 import htmlSource from "../index.html?raw";
 import manifestSource from "../public/manifest.webmanifest?raw";
 import workflowSource from "../.github/workflows/deploy.yml?raw";
-import { localDateKey, startOfWeek } from "./format";
+import { localDateKey, sanitizeDecimal, startOfWeek } from "./format";
 import {
   REST_BETWEEN_PAIRS,
   REST_WITHIN_PAIR,
@@ -12,6 +12,7 @@ import {
   carryElapsedSeconds,
   createDraft,
   cuesFromTransition,
+  lastTimeLine,
   missedThisWeek,
   prefillSetValues,
   progressionFor,
@@ -25,7 +26,7 @@ import {
 import { WORKOUTS, findPrescription } from "./program";
 import { reducer } from "./reducer";
 import { emptyState } from "./logic";
-import { parseBackup, serializeState } from "./storage";
+import { loadState, parseBackup, serializeState } from "./storage";
 import type { CarryState, Persisted, Session } from "./types";
 
 function carry(rounds = 4, target: 30 | 40 = 40): CarryState {
@@ -365,5 +366,223 @@ describe("deploy files", () => {
       expect(workflow).toContain(action);
     }
     expect(workflow).toContain("path: dist");
+  });
+});
+
+describe("wall-clock timers after Safari sleeps", () => {
+  it("anchors each carry phase to the previous phase's end, not to a late tick", () => {
+    let state = beginCarry(carry(2, 40), 0);
+    // The tick lands 1.2s late (throttled tab). Work must still end 40s after the ready phase ended.
+    state = advanceCarry(state, 6_200);
+    expect(state.timer).toMatchObject({ phase: "work", phaseEndsAt: 45_000 });
+  });
+
+  it("walks every phase that passed while the phone was locked", () => {
+    const start = beginCarry(carry(3, 30), 0);
+    // ready 0–5s, work 5–35s, rest 35–95s, ready 95–100s, work 100–130s → asleep until 110s.
+    const woke = advanceCarry(start, 110_000);
+    expect(woke.rounds[0].actualSeconds).toBe(30);
+    expect(woke.timer).toMatchObject({ phase: "work", roundIndex: 1, phaseEndsAt: 130_000 });
+    const later = advanceCarry(start, 10 * 60_000);
+    expect(later.timer.phase).toBe("done");
+    expect(later.rounds.map((round) => round.actualSeconds)).toEqual([30, 30, 30]);
+  });
+
+  it("cues the phase you wake up in, and never cues across different workouts", () => {
+    let state = reducer(emptyState(), { type: "start", workoutId: "friday", now: 0 });
+    state = reducer(state, { type: "start-carry", now: 0 });
+    const woke = reducer(state, { type: "tick", now: 110_000 });
+    expect(woke.draft?.carry?.timer.phase).toBe("work");
+    expect(cuesFromTransition(state, woke)).toEqual(["carry-go"]);
+    const running = reducer(reducer(emptyState(), { type: "start", workoutId: "monday", now: 0 }), {
+      type: "start-rest",
+      seconds: 60,
+      now: 0,
+    });
+    const replaced = reducer(running, { type: "start", workoutId: "monday", now: 1 });
+    expect(cuesFromTransition(running, { ...replaced, draft: { ...replaced.draft!, rest: { ...replaced.draft!.rest, status: "done" } } })).toEqual([]);
+  });
+
+  it("clears a leftover lift rest when carries start and ignores reset mid-carry", () => {
+    let state = reducer(emptyState(), { type: "start", workoutId: "wednesday", now: 0 });
+    state = reducer(state, { type: "start-rest", seconds: 120, now: 0 });
+    state = reducer(state, { type: "start-carry", now: 1_000 });
+    expect(state.draft?.rest.status).toBe("idle");
+    expect(state.draft?.carry?.timer.phase).toBe("ready");
+    expect(reducer(state, { type: "reset-carry" })).toBe(state);
+    expect(reducer(state, { type: "start-carry", now: 2_000 })).toBe(state);
+  });
+});
+
+describe("prefill per training day", () => {
+  const lunges = (workoutId: "monday" | "friday", finishedAt: number, weight: number, reps: number, sets: number) =>
+    session({
+      id: `${workoutId}-${finishedAt}`,
+      workoutId,
+      finishedAt,
+      exercises: [
+        {
+          exerciseId: "reverse-lunge",
+          name: "Dumbbell Reverse Lunges",
+          note: "",
+          sets: Array.from({ length: sets }, () => ({ weight, reps, done: true })),
+        },
+      ],
+    });
+
+  it("keeps Monday heavy and Friday light lunges apart", () => {
+    const history = [lunges("monday", 100, 50, 8, 4), lunges("friday", 200, 30, 10, 3)];
+    const monday = createDraft("monday", 300, history);
+    expect(monday.exercises["reverse-lunge"]?.sets.map((set) => set.weight)).toEqual(["50", "50", "50", "50"]);
+    const friday = createDraft("friday", 300, history);
+    expect(friday.exercises["reverse-lunge"]?.sets.map((set) => [set.weight, set.reps])).toEqual([
+      ["30", "10"],
+      ["30", "10"],
+      ["30", "10"],
+    ]);
+  });
+
+  it("borrows the weight from the other day but starts reps at today's target", () => {
+    const friday = createDraft("friday", 300, [lunges("monday", 100, 50, 8, 4)]);
+    expect(friday.exercises["reverse-lunge"]?.sets[0]).toMatchObject({ weight: "50", reps: "10" });
+    const fresh = createDraft("monday", 0, []);
+    expect(fresh.exercises.bench?.sets[0]).toMatchObject({ weight: "", reps: "6" });
+    expect(fresh.exercises.pullup?.sets[0]).toMatchObject({ reps: "" });
+  });
+
+  it("ignores sets that were prefilled but never checked off", () => {
+    const skipped = session({
+      id: "skipped",
+      workoutId: "monday",
+      finishedAt: 500,
+      exercises: [{ exerciseId: "bench", name: "Bench Press", note: "", sets: [{ weight: 300, reps: 6, done: false }] }],
+    });
+    const real = session({
+      id: "real",
+      workoutId: "monday",
+      finishedAt: 400,
+      exercises: [{ exerciseId: "bench", name: "Bench Press", note: "", sets: [{ weight: 135, reps: 6, done: true }] }],
+    });
+    expect(prefillSetValues([skipped, real], "bench", 2, { workoutId: "monday", prescription: findPrescription("monday", "bench")! })[0]).toEqual({
+      weight: "135",
+      reps: "6",
+    });
+    expect(lastTimeLine([skipped, real], "bench", "monday")).toBe("135 lb × 6");
+  });
+});
+
+describe("finishing", () => {
+  it("dates a workout left open overnight at the last set, not the next morning", () => {
+    const evening = new Date(2026, 11, 14, 18, 0).getTime();
+    let state = reducer(emptyState(), { type: "start", workoutId: "monday", now: evening });
+    state = reducer(state, { type: "toggle-set", exerciseId: "reverse-lunge", setIndex: 0, now: evening + 5 * 60_000 });
+    const nextMorning = evening + 14 * 60 * 60_000;
+    state = reducer(state, { type: "finish", now: nextMorning });
+    expect(state.sessions[0].finishedAt).toBe(evening + 5 * 60_000);
+    expect(state.sessions[0].durationSec).toBe(5 * 60);
+    expect(localDateKey(new Date(state.sessions[0].finishedAt))).toBe("2026-12-14");
+  });
+
+  it("keeps the seconds of a carry that is still running when you save", () => {
+    let state = reducer(emptyState(), { type: "start", workoutId: "wednesday", now: 0 });
+    state = reducer(state, { type: "start-carry", now: 0 });
+    state = reducer(state, { type: "tick", now: 5_000 });
+    state = reducer(state, { type: "finish", now: 5_000 + 22_000 });
+    expect(state.sessions[0].carry?.rounds[0].actualSeconds).toBe(22);
+  });
+
+  it("ignores a toggle for a set that doesn't exist", () => {
+    const state = reducer(emptyState(), { type: "start", workoutId: "monday", now: 0 });
+    expect(reducer(state, { type: "toggle-set", exerciseId: "curl", setIndex: 9, now: 1 })).toBe(state);
+    expect(reducer(state, { type: "toggle-set", exerciseId: "deadlift", setIndex: 0, now: 1 })).toBe(state);
+  });
+
+  it("accepts a comma decimal from the iOS keypad", () => {
+    expect(sanitizeDecimal("22,5")).toBe("22.5");
+    expect(sanitizeDecimal("1,234")).toBe("1.23");
+  });
+});
+
+describe("backup hardening", () => {
+  it("drops malformed rows instead of crashing History", () => {
+    const parsed = parseBackup(
+      JSON.stringify({
+        version: 1,
+        sessions: [
+          null,
+          { workoutId: "tuesday", finishedAt: 1 },
+          { id: "ok", workoutId: "monday", finishedAt: 10, exercises: [{ exerciseId: "bogus" }, { exerciseId: "bench", sets: [{ weight: "x", reps: 6, done: true }] }] },
+          { id: "ok", workoutId: "monday", finishedAt: 11, exercises: [] },
+          { id: "newer", workoutId: "friday", finishedAt: 20 },
+        ],
+        cardio: [{ kind: "swim", date: "2026-12-01" }, { id: "w", kind: "walk", date: "2026-12-01", steps: 4000 }, { kind: "run", date: "yesterday" }],
+      }),
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.data.sessions.map((s) => s.id)).toEqual(["newer", "ok"]);
+    expect(parsed.data.sessions[1].exercises).toEqual([
+      { exerciseId: "bench", name: "Bench Press", note: "", sets: [{ weight: null, reps: 6, done: true }] },
+    ]);
+    expect(parsed.data.cardio.map((c) => c.id)).toEqual(["w"]);
+  });
+
+  it("rebuilds a partial in-progress workout against the program", () => {
+    const parsed = parseBackup(
+      JSON.stringify({
+        version: 1,
+        sessions: [],
+        cardio: [],
+        draft: {
+          id: "d",
+          workoutId: "friday",
+          startedAt: 1000,
+          exercises: { "reverse-lunge": { sets: [{ weight: 30, reps: "10", done: true }] } },
+          carry: { rounds: [{ targetSeconds: 30, actualSeconds: 28 }], timer: { phase: "work" } },
+        },
+      }),
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const draft = parsed.data.draft!;
+    expect(draft.exercises["reverse-lunge"]?.sets).toHaveLength(3);
+    expect(draft.exercises["reverse-lunge"]?.sets[0]).toEqual({ weight: "30", reps: "10", done: true });
+    expect(draft.exercises.curl?.sets).toHaveLength(3);
+    expect(draft.exercises["close-grip"]).toBeDefined();
+    expect(draft.rest.status).toBe("idle");
+    expect(draft.carry?.rounds).toHaveLength(3);
+    expect(draft.carry?.rounds[0]).toEqual({ targetSeconds: 30, actualSeconds: 28 });
+    // A live phase without an end time can't be resumed safely.
+    expect(draft.carry?.timer.phase).toBe("idle");
+    expect(Object.keys(draft.warmup)).toHaveLength(5);
+  });
+
+  it("parks unreadable saved data instead of overwriting it", () => {
+    localStorage.clear();
+    localStorage.setItem("garage-three", "{broken");
+    expect(loadState()).toEqual(emptyState());
+    const parked = Object.keys(localStorage).filter((key) => key.startsWith("garage-three-unreadable-"));
+    expect(parked).toHaveLength(1);
+    expect(localStorage.getItem(parked[0])).toBe("{broken");
+    localStorage.clear();
+  });
+});
+
+describe("pausing carries between rounds", () => {
+  it("parks the sequence during rest and resumes at the next open round", () => {
+    let state = reducer(emptyState(), { type: "start", workoutId: "wednesday", now: 0 });
+    state = reducer(state, { type: "start-carry", now: 0 });
+    state = reducer(state, { type: "tick", now: 45_000 });
+    expect(state.draft?.carry?.timer.phase).toBe("rest");
+    state = reducer(state, { type: "pause-carry" });
+    expect(state.draft?.carry?.timer.phase).toBe("idle");
+    expect(state.draft?.carry?.rounds[0].actualSeconds).toBe(40);
+    // Time passing while paused must not advance anything.
+    expect(reducer(state, { type: "tick", now: 10 * 60_000 })).toBe(state);
+    state = reducer(state, { type: "start-carry", now: 600_000 });
+    expect(state.draft?.carry?.timer).toMatchObject({ phase: "ready", roundIndex: 1, phaseEndsAt: 605_000 });
+    // Mid-carry the only way out is "stop early", which records what you held.
+    const working = reducer(state, { type: "tick", now: 605_000 });
+    expect(reducer(working, { type: "pause-carry" })).toBe(working);
   });
 });

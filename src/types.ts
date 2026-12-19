@@ -60,6 +60,8 @@ export type Draft = {
   id: string;
   workoutId: WorkoutId;
   startedAt: number;
+  /** Last time you logged or edited something. Used to date a workout that was left open. */
+  lastActivityAt?: number;
   accumulatedPauseMs: number;
   pausedAt: number | null;
   warmup: Record<string, boolean>;

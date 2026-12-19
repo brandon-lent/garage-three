@@ -1,13 +1,16 @@
 import { createContext, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
-import { playCue, unlockAudio } from "./audio";
+import { playCue, resumeAudio, unlockAudio } from "./audio";
 import { cueLabel, cuesFromTransition } from "./logic";
 import { reducer, type Action } from "./reducer";
-import { loadState, saveState } from "./storage";
+import { loadState, requestPersistentStorage, saveState } from "./storage";
 import type { Persisted } from "./types";
+import { useWakeLock } from "./useWakeLock";
 
 type StoreValue = {
   state: Persisted;
   dispatch: (action: Action) => void;
+  /** True when the last write to localStorage failed (private mode / full storage). */
+  saveFailed: boolean;
 };
 
 const StoreContext = createContext<StoreValue | null>(null);
@@ -15,10 +18,13 @@ const StoreContext = createContext<StoreValue | null>(null);
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, undefined, loadState);
   const [announcement, setAnnouncement] = useState("");
+  const [saveFailed, setSaveFailed] = useState(false);
   const previous = useRef(state);
+  const latest = useRef(state);
+  latest.current = state;
 
   useEffect(() => {
-    saveState(state);
+    setSaveFailed(!saveState(state));
   }, [state]);
 
   useEffect(() => {
@@ -31,13 +37,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [state]);
 
   useEffect(() => {
-    dispatch({ type: "tick", now: Date.now() });
-    const id = window.setInterval(() => dispatch({ type: "tick", now: Date.now() }), 250);
-    const onVisible = () => dispatch({ type: "tick", now: Date.now() });
-    document.addEventListener("visibilitychange", onVisible);
+    requestPersistentStorage();
+    const tick = () => dispatch({ type: "tick", now: Date.now() });
+    tick();
+    const id = window.setInterval(tick, 250);
+    // Safari throttles or freezes timers in the background. Every timer is stored as a
+    // wall-clock end time, so catching up is just one tick as soon as we're visible again.
+    const onWake = () => {
+      if (document.visibilityState === "hidden") {
+        saveState(latest.current);
+        return;
+      }
+      resumeAudio();
+      tick();
+    };
+    const onHide = () => saveState(latest.current);
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("pageshow", onWake);
+    window.addEventListener("focus", onWake);
+    window.addEventListener("pagehide", onHide);
     return () => {
       window.clearInterval(id);
-      document.removeEventListener("visibilitychange", onVisible);
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("pageshow", onWake);
+      window.removeEventListener("focus", onWake);
+      window.removeEventListener("pagehide", onHide);
     };
   }, []);
 
@@ -51,7 +75,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const value = useMemo(() => ({ state, dispatch }), [state]);
+  // Keep the screen on while a workout is open so the rest timer stays visible between sets.
+  useWakeLock(state.draft != null);
+
+  const value = useMemo(() => ({ state, dispatch, saveFailed }), [state, saveFailed]);
 
   return (
     <StoreContext.Provider value={value}>

@@ -1,4 +1,4 @@
-import { parseNum, uid } from "./format";
+import { formatWeight, parseNum, uid } from "./format";
 import { inSameWeek, localDateKey, startOfWeek } from "./format";
 import {
   EXERCISES,
@@ -162,35 +162,57 @@ export function readyToBump(
   });
 }
 
-export function lastPerformance(sessions: Session[], exerciseId: ExerciseId): SessionExercise | null {
+function hasLoggedDoneSet(exercise: SessionExercise | undefined): exercise is SessionExercise {
+  return !!exercise?.sets.some((set) => set.done && (set.weight != null || set.reps != null));
+}
+
+/**
+ * Most recent session where this lift had at least one completed set with numbers.
+ * When a workout is given, that day's history wins: Monday's heavy 4×8 lunges and
+ * Friday's lighter 3×10 lunges should not prefill each other.
+ */
+export function lastPerformance(
+  sessions: Session[],
+  exerciseId: ExerciseId,
+  workoutId?: WorkoutId,
+): (SessionExercise & { workoutId: WorkoutId; finishedAt: number }) | null {
   const ordered = [...sessions].sort((a, b) => b.finishedAt - a.finishedAt);
-  for (const session of ordered) {
-    const exercise = session.exercises.find((item) => item.exerciseId === exerciseId);
-    if (exercise?.sets.some((set) => set.weight != null || set.reps != null)) return exercise;
-  }
-  return null;
+  const pick = (sameDay: boolean) => {
+    for (const session of ordered) {
+      if (sameDay && session.workoutId !== workoutId) continue;
+      const exercise = session.exercises.find((item) => item.exerciseId === exerciseId);
+      if (hasLoggedDoneSet(exercise)) {
+        return { ...exercise, workoutId: session.workoutId, finishedAt: session.finishedAt };
+      }
+    }
+    return null;
+  };
+  return (workoutId ? pick(true) : null) ?? pick(false);
+}
+
+/** "8/leg" → "8", "10–12" → "10", "max" → "". */
+export function targetReps(prescription: Prescription): string {
+  const match = /^\d+/.exec(prescription.repsLabel);
+  return match ? match[0] : "";
 }
 
 export function prefillSetValues(
   sessions: Session[],
   exerciseId: ExerciseId,
   count: number,
+  context?: { workoutId: WorkoutId; prescription: Prescription },
 ): { weight: string; reps: string }[] {
-  const last = lastPerformance(sessions, exerciseId);
-  const logged = last?.sets ?? [];
-  let fallback: { weight: number | null; reps: number | null } | null = null;
-  for (let i = logged.length - 1; i >= 0; i -= 1) {
-    if (logged[i].weight != null || logged[i].reps != null) {
-      fallback = logged[i];
-      break;
-    }
-  }
+  const last = lastPerformance(sessions, exerciseId, context?.workoutId);
+  const logged = (last?.sets ?? []).filter((set) => set.done && (set.weight != null || set.reps != null));
+  // Reps carry over only from the same day's prescription; otherwise start at today's target.
+  const sameDay = !context || last?.workoutId === context.workoutId;
+  const defaultReps = context ? targetReps(context.prescription) : "";
+  const fallback = logged.length ? logged[logged.length - 1] : null;
   return Array.from({ length: count }, (_, index) => {
-    const candidate = logged[index];
-    const src = candidate && (candidate.weight != null || candidate.reps != null) ? candidate : fallback;
+    const src = logged[index] ?? fallback;
     return {
       weight: src?.weight != null ? String(src.weight) : "",
-      reps: src?.reps != null ? String(src.reps) : "",
+      reps: sameDay && src?.reps != null ? String(src.reps) : defaultReps,
     };
   });
 }
@@ -203,8 +225,8 @@ export function lastCarryWeight(sessions: Session[]): string {
   return "";
 }
 
-function blankLog(sessions: Session[], exercise: Prescription): ExerciseLog {
-  const values = prefillSetValues(sessions, exercise.id, exercise.sets);
+function blankLog(sessions: Session[], exercise: Prescription, workoutId: WorkoutId): ExerciseLog {
+  const values = prefillSetValues(sessions, exercise.id, exercise.sets, { workoutId, prescription: exercise });
   return {
     note: "",
     sets: values.map((value) => ({ weight: value.weight, reps: value.reps, done: false })),
@@ -215,7 +237,7 @@ export function createDraft(workoutId: WorkoutId, now: number, sessions: Session
   const workout = getWorkout(workoutId);
   const exercises: Draft["exercises"] = {};
   for (const exercise of exercisesUsed(workout)) {
-    exercises[exercise.id] = blankLog(sessions, exercise);
+    exercises[exercise.id] = blankLog(sessions, exercise, workoutId);
   }
   const carry: CarryState | null =
     workout.carryRounds == null
@@ -235,6 +257,7 @@ export function createDraft(workoutId: WorkoutId, now: number, sessions: Session
     id: uid(),
     workoutId,
     startedAt: now,
+    lastActivityAt: now,
     accumulatedPauseMs: 0,
     pausedAt: null,
     warmup,
@@ -285,17 +308,22 @@ export function carryElapsedSeconds(carry: CarryState, now: number): number {
   return Math.max(0, Math.round(round.targetSeconds - remaining));
 }
 
-export function advanceCarry(carry: CarryState, now: number): CarryState {
+/**
+ * One phase transition. The next phase is anchored to the previous phase's
+ * scheduled end (not to "now"), so a late tick never stretches a phase.
+ */
+function stepCarry(carry: CarryState, now: number): CarryState {
   const timer = carry.timer;
   if (timer.phase !== "ready" && timer.phase !== "work" && timer.phase !== "rest") return carry;
   if (timer.phaseEndsAt == null || now < timer.phaseEndsAt) return carry;
+  const endedAt = timer.phaseEndsAt;
 
   if (timer.phase === "ready") {
     const round = carry.rounds[timer.roundIndex];
     const seconds = round?.targetSeconds ?? carry.selectedTarget;
     return {
       ...carry,
-      timer: { phase: "work", roundIndex: timer.roundIndex, phaseEndsAt: now + seconds * 1000 },
+      timer: { phase: "work", roundIndex: timer.roundIndex, phaseEndsAt: endedAt + seconds * 1000 },
     };
   }
 
@@ -303,21 +331,39 @@ export function advanceCarry(carry: CarryState, now: number): CarryState {
     const rounds = carry.rounds.map((round, index) =>
       index === timer.roundIndex ? { ...round, actualSeconds: round.targetSeconds } : round,
     );
-    const last = timer.roundIndex >= rounds.length - 1;
+    const nextOpen = rounds.findIndex((round) => round.actualSeconds == null);
     return {
       ...carry,
       rounds,
-      timer: last
-        ? { phase: "done", roundIndex: timer.roundIndex, phaseEndsAt: null }
-        : { phase: "rest", roundIndex: timer.roundIndex, phaseEndsAt: now + CARRY_REST_SEC * 1000 },
+      timer:
+        nextOpen < 0
+          ? { phase: "done", roundIndex: timer.roundIndex, phaseEndsAt: null }
+          : { phase: "rest", roundIndex: timer.roundIndex, phaseEndsAt: endedAt + CARRY_REST_SEC * 1000 },
     };
   }
 
-  const nextIndex = Math.min(timer.roundIndex + 1, carry.rounds.length - 1);
+  const nextOpen = carry.rounds.findIndex((round) => round.actualSeconds == null);
+  if (nextOpen < 0) {
+    return { ...carry, timer: { phase: "done", roundIndex: timer.roundIndex, phaseEndsAt: null } };
+  }
   return {
     ...carry,
-    timer: { phase: "ready", roundIndex: nextIndex, phaseEndsAt: now + READY_SEC * 1000 },
+    timer: { phase: "ready", roundIndex: nextOpen, phaseEndsAt: endedAt + READY_SEC * 1000 },
   };
+}
+
+/**
+ * Brings the carry timer up to wall-clock time. If Safari was backgrounded or
+ * the phone was locked across several phases, this walks every missed phase.
+ */
+export function advanceCarry(carry: CarryState, now: number): CarryState {
+  let current = carry;
+  for (let guard = 0; guard < carry.rounds.length * 3 + 3; guard += 1) {
+    const next = stepCarry(current, now);
+    if (next === current) break;
+    current = next;
+  }
+  return current;
 }
 
 export function beginCarry(carry: CarryState, now: number): CarryState {
@@ -333,7 +379,7 @@ export function stopCarryEarly(carry: CarryState, now: number): CarryState {
   const index = carry.timer.roundIndex;
   const elapsed = carryElapsedSeconds(carry, now);
   const rounds = carry.rounds.map((round, i) => (i === index ? { ...round, actualSeconds: elapsed } : round));
-  const last = index >= rounds.length - 1;
+  const last = !rounds.some((round) => round.actualSeconds == null);
   return {
     ...carry,
     rounds,
@@ -352,16 +398,18 @@ export function advanceDraftTimers(draft: Draft, now: number): Draft {
 
 export function cuesFromTransition(prev: Persisted, next: Persisted): CueKind[] {
   const cues: CueKind[] = [];
-  const prevRest = prev.draft?.rest;
-  const nextRest = next.draft?.rest;
-  if (prevRest?.status === "running" && nextRest?.status === "done") cues.push("rest-done");
-  const prevPhase = prev.draft?.carry?.timer.phase;
-  const nextPhase = next.draft?.carry?.timer.phase;
-  if (prevPhase && nextPhase && prevPhase !== nextPhase) {
-    if (prevPhase === "ready" && nextPhase === "work") cues.push("carry-go");
-    if (prevPhase === "work" && (nextPhase === "rest" || nextPhase === "done")) cues.push("carry-stop");
-    if (prevPhase === "rest" && nextPhase === "ready") cues.push("carry-rest-done");
-  }
+  if (!prev.draft || !next.draft || prev.draft.id !== next.draft.id) return cues;
+  const prevRest = prev.draft.rest;
+  const nextRest = next.draft.rest;
+  if (prevRest.status === "running" && nextRest.status === "done") cues.push("rest-done");
+  const before = prev.draft.carry?.timer;
+  const after = next.draft.carry?.timer;
+  if (!before || !after || before.phase === "idle") return cues;
+  if (before.phase === after.phase && before.roundIndex === after.roundIndex) return cues;
+  // Several phases may pass in one tick after the phone wakes up. Cue the phase you are in now.
+  if (after.phase === "work") cues.push("carry-go");
+  else if (after.phase === "rest" || (after.phase === "done" && before.phase !== "done")) cues.push("carry-stop");
+  else if (after.phase === "ready") cues.push("carry-rest-done");
   return cues;
 }
 
@@ -378,7 +426,29 @@ export function cueLabel(kind: CueKind): string {
   }
 }
 
-export function draftToSession(draft: Draft, now: number): Session {
+/** A draft nobody has touched for this long was almost certainly left open by mistake. */
+export const STALE_DRAFT_MS = 3 * 60 * 60 * 1000;
+
+export function draftLastActivity(draft: Draft): number {
+  return Math.max(draft.startedAt, draft.lastActivityAt ?? draft.startedAt);
+}
+
+export function isStaleDraft(draft: Draft, now: number): boolean {
+  return now - draftLastActivity(draft) > STALE_DRAFT_MS;
+}
+
+/**
+ * When saving a workout that was left open (e.g. finished the next morning),
+ * stamp it at the last thing you did so it lands on the right day.
+ */
+export function finishTime(draft: Draft, now: number): number {
+  return isStaleDraft(draft, now) ? draftLastActivity(draft) : now;
+}
+
+export function draftToSession(draft: Draft, requestedNow: number): Session {
+  const now = finishTime(draft, requestedNow);
+  const carryState =
+    draft.carry && draft.carry.timer.phase === "work" ? stopCarryEarly(draft.carry, now) : draft.carry;
   const workout = getWorkout(draft.workoutId);
   const activeIds = new Set(activePlan(workout, draft.fridayPress).map((item) => item.exercise.id));
   const extra = (Object.keys(draft.exercises) as ExerciseId[]).filter((id) => {
@@ -406,10 +476,10 @@ export function draftToSession(draft: Draft, now: number): Session {
         })),
       };
     }),
-    carry: draft.carry
+    carry: carryState
       ? {
-          implementWeight: parseNum(draft.carry.implementWeight),
-          rounds: draft.carry.rounds.map((round) => ({
+          implementWeight: parseNum(carryState.implementWeight),
+          rounds: carryState.rounds.map((round) => ({
             targetSeconds: round.targetSeconds,
             actualSeconds: round.actualSeconds,
           })),
@@ -527,4 +597,30 @@ export function movementLine(workoutId: WorkoutId, press: PressChoice): string {
   const names = activePlan(workout, press).map((item) => EXERCISES[item.exercise.id].short);
   if (workout.carryRounds) names.push("Farmer carries");
   return names.join(" · ");
+}
+
+export function hasLoggedWork(draft: Draft): boolean {
+  return countDoneSets(draft) > 0 || !!draft.carry?.rounds.some((round) => round.actualSeconds != null);
+}
+
+export function carryIsLive(carry: CarryState | null | undefined): boolean {
+  const phase = carry?.timer.phase;
+  return phase === "ready" || phase === "work" || phase === "rest";
+}
+
+/** "40×8, 8, 8, 8" style recap of the last time a lift was done, preferring the same day. */
+export function lastTimeLine(sessions: Session[], exerciseId: ExerciseId, workoutId: WorkoutId): string | null {
+  const last = lastPerformance(sessions, exerciseId, workoutId);
+  if (!last) return null;
+  const done = last.sets.filter((set) => set.done);
+  if (!done.length) return null;
+  const meta = EXERCISES[exerciseId];
+  const weights = [...new Set(done.map((set) => set.weight).filter((w): w is number => w != null))];
+  const reps = done.map((set) => (set.reps == null ? "—" : String(set.reps))).join(", ");
+  const unit = meta.perLeg ? "/leg" : "";
+  if (!meta.tracksWeight || weights.length === 0) return `${reps}${unit}`;
+  if (weights.length === 1) return `${formatWeight(weights[0])} lb × ${reps}${unit}`;
+  return done
+    .map((set) => `${set.weight == null ? "BW" : formatWeight(set.weight)}×${set.reps ?? "—"}`)
+    .join(", ") + unit;
 }

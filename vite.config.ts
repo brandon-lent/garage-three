@@ -25,5 +25,7 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: "./src/test/setup.ts",
+    // Process the real stylesheet so tests can assert iOS no-zoom / safe-area rules via ?raw.
+    css: { include: [/index\.css/] },
   },
 });

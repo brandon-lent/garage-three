@@ -15,34 +15,49 @@ export function CarryPanel({ onStart }: { onStart?: () => void }) {
 
   const remaining =
     live && carry.timer.phaseEndsAt != null ? countdownSeconds(carry.timer.phaseEndsAt, now) : phase === "idle" ? READY_SEC : 0;
-  const total = phase === "ready" ? READY_SEC : phase === "rest" ? CARRY_REST_SEC : phase === "work" ? carry.rounds[carry.timer.roundIndex]?.targetSeconds ?? carry.selectedTarget : 1;
+  const total =
+    phase === "ready"
+      ? READY_SEC
+      : phase === "rest"
+        ? CARRY_REST_SEC
+        : phase === "work"
+          ? (carry.rounds[carry.timer.roundIndex]?.targetSeconds ?? carry.selectedTarget)
+          : 1;
   const progress = live ? Math.max(0, Math.min(1, remaining / total)) : 0;
   const roundNo = carry.timer.roundIndex + 1;
+  const nextOpen = carry.rounds.findIndex((round) => round.actualSeconds == null);
   const phaseText =
     phase === "ready"
       ? `Get ready · round ${roundNo} of ${carry.rounds.length}`
       : phase === "work"
         ? `Carry · round ${roundNo} of ${carry.rounds.length}`
         : phase === "rest"
-          ? `Rest · next round ${Math.min(roundNo + 1, carry.rounds.length)} of ${carry.rounds.length}`
+          ? `Rest · next round ${nextOpen < 0 ? roundNo : nextOpen + 1} of ${carry.rounds.length}`
           : phase === "done"
             ? "Carries done"
             : "Farmer carries";
+  const anyHeld = carry.rounds.some((round) => round.actualSeconds != null);
 
   const setTarget = (seconds: CarryTarget) => dispatch({ type: "set-carry-target", seconds });
 
   return (
-    <section className={phase === "idle" ? "panel" : "panel carry-live"} data-testid="carry-panel" aria-label="Farmer carries">
+    <section className={`panel carry ${phase}`} data-testid="carry-panel" aria-label="Farmer carries" id="carry-panel">
       <div className="carry-top">
         <p className={`phase ${phase}`} data-testid="carry-phase">
           {phaseText}
         </p>
-        <p className="quiet">{carry.rounds.length} rounds</p>
+        <p className="quiet">
+          {carry.rounds.length} rounds{carry.implementWeight ? ` · ${carry.implementWeight} lb` : ""}
+        </p>
       </div>
-      {phase === "idle" && <p className="hint">Heavy, for example 40 lb kettlebells or dumbbells. 5s get ready, then the carry, then 60s rest.</p>}
+      {phase === "idle" && (
+        <p className="hint">
+          Heavy — e.g. 40 lb kettlebells or dumbbells. 5s to get ready, then the carry, then 60s rest. It advances on its own.
+        </p>
+      )}
       {live && (
         <>
-          <div className="carry-clock" data-testid="carry-clock">
+          <div className="carry-clock" data-testid="carry-clock" role="timer" aria-label={`${phaseText}, ${remaining} seconds`}>
             {formatClock(remaining)}
           </div>
           <div className="track" aria-hidden="true">
@@ -50,27 +65,31 @@ export function CarryPanel({ onStart }: { onStart?: () => void }) {
           </div>
         </>
       )}
-      <div className="choice-row" role="group" aria-label="Carry length">
-        {([30, 40] as CarryTarget[]).map((seconds) => (
-          <button
-            key={seconds}
-            type="button"
-            className="choice"
-            aria-pressed={carry.selectedTarget === seconds}
-            disabled={phase === "work"}
-            data-testid={`carry-target-${seconds}`}
-            onClick={() => setTarget(seconds)}
-          >
-            {seconds}s
-          </button>
-        ))}
-      </div>
-      {phase === "idle" && (
+      {phase !== "done" && (
+        <div className="choice-row" role="group" aria-label="Carry length">
+          {([30, 40] as CarryTarget[]).map((seconds) => (
+            <button
+              key={seconds}
+              type="button"
+              className="choice"
+              aria-pressed={carry.selectedTarget === seconds}
+              disabled={phase === "work"}
+              data-testid={`carry-target-${seconds}`}
+              onClick={() => setTarget(seconds)}
+            >
+              {seconds}s hold
+            </button>
+          ))}
+        </div>
+      )}
+      {(phase === "idle" || phase === "done") && (
         <label className="field">
-          Implement weight (lb)
+          Weight per hand (lb)
           <input
             data-testid="carry-weight"
             inputMode="decimal"
+            enterKeyHint="done"
+            autoComplete="off"
             value={carry.implementWeight}
             placeholder="40"
             onChange={(event) => dispatch({ type: "set-carry-weight", weight: sanitizeDecimal(event.target.value) })}
@@ -88,7 +107,7 @@ export function CarryPanel({ onStart }: { onStart?: () => void }) {
             onStart?.();
           }}
         >
-          Start carries
+          {anyHeld ? "Resume carries" : "Start carries"}
         </button>
       )}
       {phase === "work" && (
@@ -101,22 +120,30 @@ export function CarryPanel({ onStart }: { onStart?: () => void }) {
             dispatch({ type: "stop-carry", now: Date.now() });
           }}
         >
-          Stop early
+          Set down · stop early
+        </button>
+      )}
+      {(phase === "ready" || phase === "rest") && (
+        <button type="button" className="ghost wide" data-testid="carry-pause" onClick={() => dispatch({ type: "pause-carry" })}>
+          Pause carries
         </button>
       )}
       <ol className="rounds">
-        {carry.rounds.map((round, index) => (
-          <li key={index} data-testid={`carry-round-${index}`}>
-            <span>Round {index + 1}</span>
-            <strong>
-              {round.actualSeconds == null
-                ? `${round.targetSeconds}s target`
-                : `${round.targetSeconds}s target · ${round.actualSeconds}s held`}
-            </strong>
-          </li>
-        ))}
+        {carry.rounds.map((round, index) => {
+          const current = live && index === carry.timer.roundIndex && phase !== "rest";
+          return (
+            <li key={index} data-testid={`carry-round-${index}`} className={current ? "current" : round.actualSeconds != null ? "held" : ""}>
+              <span>Round {index + 1}</span>
+              <strong>
+                {round.actualSeconds == null
+                  ? `${round.targetSeconds}s target`
+                  : `${round.targetSeconds}s target · ${round.actualSeconds}s held`}
+              </strong>
+            </li>
+          );
+        })}
       </ol>
-      {(phase === "idle" || phase === "done") && carry.rounds.some((round) => round.actualSeconds != null) && (
+      {(phase === "idle" || phase === "done") && anyHeld && (
         <button type="button" className="text-btn" data-testid="carry-reset" onClick={() => dispatch({ type: "reset-carry" })}>
           Reset carries
         </button>
